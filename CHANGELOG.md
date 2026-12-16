@@ -4,6 +4,14 @@ All notable changes to Bemby are documented here.
 
 ---
 
+## v1.0.8
+
+新增 Telegram 二维码扫码登录：支持在账户列表直接「扫码登录」添加新账户（扫码后自动回填手机号、显示名称与用户名），也支持对已有未认证或会话失效的账户通过扫码重新认证。后端基于 MTProto `auth.ExportLoginToken` / `auth.ImportLoginToken` 自动处理跨 DC 迁移、二维码过期自动刷新与两步验证（2FA）。
+
+Added Telegram QR code login: add new accounts directly via QR scan (auto-filling phone number, display name, and username) and re-authenticate existing accounts without SMS/app verification codes. Handles cross-DC token migration, automatic QR refresh, and 2FA passwords.
+
+---
+
 ## v1.0.7
 
 新增轻量通用工作流：命名网页会话可跨动作保留，网页与 Telegram 步骤通过 `${vars.name}` 变量传递数据。增加网页内容/属性/地址/可见状态提取、正则变量处理、动作执行条件，以及 Telegram 新回复保存与明确来源消息的按钮点击。步骤输出按会话关联，整链重试重置变量和消息锚点，任务结束、失败或取消后统一释放浏览器。敏感变量在文本日志和页面截图中遮盖。

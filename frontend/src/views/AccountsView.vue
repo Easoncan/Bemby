@@ -110,6 +110,9 @@
           <i class="fa-solid fa-layer-group"></i>
           {{ t("accounts.bulkAdd.btn") }}
         </button>
+        <button class="btn btn-secondary" @click="openQrAdd">
+          <i class="fa-solid fa-qrcode"></i> {{ t("accounts.qrLoginBtn") }}
+        </button>
         <button class="btn btn-primary" @click="openAdd">
           <i class="fa-solid fa-plus"></i> {{ t("accounts.addBtn") }}
         </button>
@@ -2608,16 +2611,81 @@
       </div>
     </div>
 
-    <!-- Auth modal -->
+    <!-- Auth modal (code / passkey / QR login / QR add) -->
     <div v-if="showAuth" class="modal-backdrop">
       <div class="modal">
         <h3 class="modal-title">
-          {{ t("accounts.authTitle") }} — {{ authTarget?.name }}
+          {{
+            authTarget
+              ? `${t("accounts.authTitle")} — ${authTarget.name}`
+              : t("accounts.qrAddTitle")
+          }}
         </h3>
         <div v-if="authError" class="error-msg">{{ authError }}</div>
 
-        <!-- Step: request code / start login -->
-        <div v-if="authStep === 'idle'">
+        <!-- Step: QR add new account setup -->
+        <div v-if="authStep === 'qr_setup'">
+          <div class="form-group">
+            <label class="form-label">{{ t("accounts.qrNameOptional") }}</label>
+            <input
+              v-model.trim="qrForm.name"
+              class="form-input"
+              placeholder="e.g. My Account"
+            />
+          </div>
+          <template v-if="!hasGlobalTgCreds">
+            <div class="form-group" style="max-width: 140px">
+              <label class="form-label">{{ t("accounts.labelApiId") }}</label>
+              <input v-model.trim="qrForm.apiId" class="form-input" type="number" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">{{ t("accounts.labelApiHash") }}</label>
+              <input
+                v-model.trim="qrForm.apiHash"
+                class="form-input"
+                placeholder="32-char hex"
+                style="font-family: monospace"
+              />
+            </div>
+          </template>
+          <div v-if="proxiesList.length" class="form-group">
+            <label class="form-label">{{ t("accounts.labelProxy") }}</label>
+            <select v-model="qrForm.proxyId" class="form-select">
+              <option value="">{{ t("accounts.proxyNone") }}</option>
+              <option v-for="p in proxiesList" :key="p.id" :value="p.id">
+                {{ p.name }}
+              </option>
+            </select>
+          </div>
+          <div v-if="appClientsList.length" class="form-group">
+            <label class="form-label">{{ t("accounts.labelAppClient") }}</label>
+            <select v-model="qrForm.appClientId" class="form-select">
+              <option value="">
+                {{ t("accounts.appClientDefault")
+                }}{{ defaultClientName ? ` (${defaultClientName})` : "" }}
+              </option>
+              <option v-for="c in appClientsList" :key="c.id" :value="c.id">
+                {{ c.name }}
+              </option>
+            </select>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" @click="closeAuth">
+              <i class="fa-solid fa-xmark"></i> {{ t("common.cancel") }}
+            </button>
+            <button
+              class="btn btn-primary"
+              :disabled="authBusy"
+              @click="startQr"
+            >
+              <i class="fa-solid fa-qrcode"></i>
+              {{ authBusy ? t("accounts.qrStarting") : t("accounts.qrStartBtn") }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Step: request code / start login (existing account) -->
+        <div v-else-if="authStep === 'idle'">
           <!-- Usable passkey: log in with it automatically, then ask for 2FA. -->
           <template v-if="authTarget?.hasBembyPasskey">
             <p
@@ -2627,14 +2695,24 @@
               <i class="fa-solid fa-spinner fa-spin" style="margin-right: 6px"></i>
               {{ t("accounts.authPasskeyProgress") }}
             </p>
-            <button
-              v-else
-              class="btn btn-primary"
-              @click="sendCode"
-            >
-              <i class="fa-solid fa-key"></i>
-              {{ t("accounts.loginPasskey") }}
-            </button>
+            <div v-else class="auth-method-actions">
+              <button
+                class="btn btn-primary"
+                :disabled="authBusy"
+                @click="sendCode"
+              >
+                <i class="fa-solid fa-key"></i>
+                {{ t("accounts.loginPasskey") }}
+              </button>
+              <button
+                class="btn btn-secondary"
+                :disabled="authBusy"
+                @click="startQr"
+              >
+                <i class="fa-solid fa-qrcode"></i>
+                {{ t("accounts.qrLoginBtn") }}
+              </button>
+            </div>
           </template>
           <template v-else>
             <p style="color: #666; margin-bottom: 16px; font-size: 13px">
@@ -2642,15 +2720,66 @@
               <strong>{{ authTarget?.phoneNumber }}</strong
               >.
             </p>
-            <button
-              class="btn btn-primary"
-              :disabled="authBusy"
-              @click="sendCode"
-            >
-              <i class="fa-solid fa-paper-plane"></i>
-              {{ authBusy ? t("accounts.sending") : t("accounts.sendCode") }}
-            </button>
+            <div class="auth-method-actions">
+              <button
+                class="btn btn-primary"
+                :disabled="authBusy"
+                @click="sendCode"
+              >
+                <i class="fa-solid fa-paper-plane"></i>
+                {{ authBusy ? t("accounts.sending") : t("accounts.sendCode") }}
+              </button>
+              <button
+                class="btn btn-secondary"
+                :disabled="authBusy"
+                @click="startQr"
+              >
+                <i class="fa-solid fa-qrcode"></i>
+                {{ t("accounts.qrLoginBtn") }}
+              </button>
+            </div>
           </template>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" @click="closeAuth">
+              <i class="fa-solid fa-xmark"></i> {{ t("common.cancel") }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Step: scan QR code -->
+        <div v-else-if="authStep === 'qr'" class="qr-auth-box">
+          <p class="qr-auth-guide">{{ t("accounts.qrScanGuide") }}</p>
+          <div class="qr-image-wrap">
+            <img
+              v-if="qrDataUrl"
+              :src="qrDataUrl"
+              alt="Telegram QR Login"
+              class="qr-image"
+            />
+            <div v-else class="qr-loading">
+              <i class="fa-solid fa-spinner fa-spin"></i>
+            </div>
+          </div>
+          <div class="qr-status-line">
+            <i class="fa-solid fa-spinner fa-spin" style="margin-right: 6px"></i>
+            <span>{{ t("accounts.qrWaiting") }}</span>
+          </div>
+          <div v-if="qrSecondsLeft > 0" class="qr-expire-hint">
+            {{ t("accounts.qrExpiresIn").replace("{s}", String(qrSecondsLeft)) }}
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" @click="closeAuth">
+              <i class="fa-solid fa-xmark"></i> {{ t("common.cancel") }}
+            </button>
+            <button
+              class="btn btn-secondary"
+              :disabled="authBusy"
+              @click="refreshQr"
+            >
+              <i class="fa-solid fa-arrows-rotate"></i>
+              {{ t("accounts.qrRefreshBtn") }}
+            </button>
+          </div>
         </div>
 
         <!-- Step: enter OTP -->
@@ -2698,6 +2827,14 @@
             <i class="fa-solid fa-key" style="margin-right: 6px"></i>
             {{ t("accounts.authPasskeyOk") }}
           </div>
+          <div
+            v-if="authViaQr && qrTwoFaHint"
+            class="info-box"
+            style="margin-bottom: 14px"
+          >
+            <i class="fa-solid fa-circle-info" style="margin-right: 6px"></i>
+            {{ t("accounts.qrTwoFaHint") }}: {{ qrTwoFaHint }}
+          </div>
           <div class="form-group">
             <label class="form-label">{{ t("accounts.labelTwoFa") }}</label>
             <input
@@ -2705,6 +2842,7 @@
               class="form-input"
               type="password"
               autofocus
+              @keyup.enter="verify2fa"
             />
           </div>
           <div class="modal-footer">
@@ -2816,7 +2954,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
+import QRCode from "qrcode";
 import {
   accountsApi,
   settingsApi,
@@ -3547,14 +3686,31 @@ async function doImport() {
 // ── Auth state ────────────────────────────────────────────────────────────────
 const showAuth = ref(false);
 const authTarget = ref<Account | null>(null);
-const authStep = ref<"idle" | "code" | "2fa">("idle");
+const authStep = ref<"idle" | "qr_setup" | "qr" | "code" | "2fa">("idle");
 const authCode = ref("");
 const authPassword = ref("");
 const authError = ref("");
 const authBusy = ref(false);
 const isCodeViaApp = ref(false);
 const authViaPasskey = ref(false);
+const authViaQr = ref(false);
 const resendBusy = ref(false);
+
+const qrForm = reactive({
+  name: "",
+  apiId: "",
+  apiHash: "",
+  proxyId: "",
+  appClientId: "",
+});
+const qrSessionId = ref<string | null>(null);
+const qrUrl = ref("");
+const qrDataUrl = ref("");
+const qrExpiresAt = ref(0);
+const qrSecondsLeft = ref(0);
+const qrTwoFaHint = ref<string | null>(null);
+let qrPollTimer: ReturnType<typeof setTimeout> | null = null;
+let qrCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
 // ── Bulk add state ────────────────────────────────────────────────────────────
 const showBulkAdd = ref(false);
@@ -5003,25 +5159,144 @@ async function openCheckStatus(a: Account) {
 }
 
 // ── Auth flow ─────────────────────────────────────────────────────────────────
+function stopQrTimers() {
+  if (qrPollTimer) {
+    clearTimeout(qrPollTimer);
+    qrPollTimer = null;
+  }
+  if (qrCountdownTimer) {
+    clearInterval(qrCountdownTimer);
+    qrCountdownTimer = null;
+  }
+}
+
+function resetQrState(cancelRemote = true) {
+  stopQrTimers();
+  const id = qrSessionId.value;
+  qrSessionId.value = null;
+  qrUrl.value = "";
+  qrDataUrl.value = "";
+  qrExpiresAt.value = 0;
+  qrSecondsLeft.value = 0;
+  qrTwoFaHint.value = null;
+  if (cancelRemote && id) {
+    accountsApi.cancelQrLogin(id).catch(() => undefined);
+  }
+}
+
+onUnmounted(() => {
+  resetQrState(true);
+});
+
+async function renderQrUrl(url: string, expiresAt: number) {
+  qrExpiresAt.value = expiresAt;
+  qrSecondsLeft.value = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+  if (url !== qrUrl.value || !qrDataUrl.value) {
+    qrUrl.value = url;
+    qrDataUrl.value = await QRCode.toDataURL(url, {
+      width: 240,
+      margin: 2,
+      color: { dark: "#111111", light: "#ffffff" },
+    });
+  }
+}
+
+function startQrCountdown() {
+  if (qrCountdownTimer) clearInterval(qrCountdownTimer);
+  qrCountdownTimer = setInterval(() => {
+    qrSecondsLeft.value = Math.max(
+      0,
+      Math.ceil((qrExpiresAt.value - Date.now()) / 1000),
+    );
+  }, 1000);
+}
+
+function scheduleQrPoll() {
+  if (qrPollTimer) clearTimeout(qrPollTimer);
+  qrPollTimer = setTimeout(() => {
+    void pollQrOnce(false);
+  }, 1500);
+}
+
+async function pollQrOnce(forceRefresh: boolean) {
+  const id = qrSessionId.value;
+  if (!id || !showAuth.value || authStep.value !== "qr") return;
+  try {
+    const res = await accountsApi.pollQrLogin(id, forceRefresh);
+    if (qrSessionId.value !== id) return;
+    if (res.status === "pending") {
+      await renderQrUrl(res.qrUrl, res.expiresAt);
+      scheduleQrPoll();
+    } else if (res.status === "2fa") {
+      stopQrTimers();
+      qrTwoFaHint.value = res.hint;
+      authViaQr.value = true;
+      authPassword.value = "";
+      authStep.value = "2fa";
+    } else if (res.status === "done") {
+      resetQrState(false);
+      showAuth.value = false;
+      await load();
+    } else if (res.status === "error") {
+      stopQrTimers();
+      qrSessionId.value = null;
+      authError.value = authErrorText(res.error);
+    }
+  } catch (err: any) {
+    if (qrSessionId.value !== id) return;
+    stopQrTimers();
+    qrSessionId.value = null;
+    authError.value = authErrorText(
+      err.response?.data?.error ?? err.message ?? "",
+    );
+  }
+}
+
+function openQrAdd() {
+  resetQrState(true);
+  authTarget.value = null;
+  authStep.value = "qr_setup";
+  authCode.value = "";
+  authPassword.value = "";
+  authError.value = "";
+  authViaPasskey.value = false;
+  authViaQr.value = true;
+  Object.assign(qrForm, {
+    name: "",
+    apiId: "",
+    apiHash: "",
+    proxyId: "",
+    appClientId: "",
+  });
+  showAuth.value = true;
+}
+
 function openAuth(a: Account) {
+  resetQrState(true);
   authTarget.value = a;
   authStep.value = "idle";
   authCode.value = "";
   authPassword.value = "";
   authError.value = "";
   authViaPasskey.value = false;
+  authViaQr.value = false;
   showAuth.value = true;
   // With a usable stored passkey, skip the idle step: log in and go straight to 2FA.
   if (a.hasBembyPasskey) sendCode();
 }
 
 function closeAuth() {
+  resetQrState(true);
   showAuth.value = false;
 }
 
 // Translate known Telegram auth refusal codes into readable, localised messages.
 function authErrorText(raw: string): string {
   if (!raw) return t("accounts.errors.verifyFailed");
+  if (raw.includes("QR_PHONE_MISMATCH")) return t("accounts.qrPhoneMismatch");
+  if (raw.includes("QR_ACCOUNT_EXISTS")) return t("accounts.qrAccountExists");
+  if (raw.includes("apiId and apiHash are required"))
+    return t("accounts.errors.apiCredsRequired");
   if (raw.includes("PASSWORD_HASH_INVALID"))
     return t("accounts.twoFaWrongPassword");
   if (raw.includes("PHONE_CODE_INVALID") || raw.includes("PHONE_CODE_EMPTY"))
@@ -5032,9 +5307,64 @@ function authErrorText(raw: string): string {
   return raw;
 }
 
+async function startQr() {
+  authError.value = "";
+  if (
+    !authTarget.value &&
+    !hasGlobalTgCreds.value &&
+    (!qrForm.apiId || !qrForm.apiHash)
+  ) {
+    authError.value = t("accounts.errors.apiCredsRequired");
+    return;
+  }
+  resetQrState(true);
+  authBusy.value = true;
+  try {
+    const payload = authTarget.value
+      ? { accountId: authTarget.value.id }
+      : {
+          name: qrForm.name || undefined,
+          apiId: qrForm.apiId ? Number(qrForm.apiId) : undefined,
+          apiHash: qrForm.apiHash || undefined,
+          proxyId: qrForm.proxyId || null,
+          appClientId: qrForm.appClientId || null,
+        };
+    const started = await accountsApi.startQrLogin(payload);
+    qrSessionId.value = started.qrId;
+    authViaQr.value = true;
+    authStep.value = "qr";
+    await renderQrUrl(started.qrUrl, started.expiresAt);
+    startQrCountdown();
+    scheduleQrPoll();
+  } catch (err: any) {
+    authError.value = authErrorText(
+      err.response?.data?.error ?? err.message ?? "",
+    );
+  } finally {
+    authBusy.value = false;
+  }
+}
+
+async function refreshQr() {
+  if (!qrSessionId.value) {
+    await startQr();
+    return;
+  }
+  stopQrTimers();
+  authBusy.value = true;
+  authError.value = "";
+  try {
+    await pollQrOnce(true);
+    if (qrSessionId.value && authStep.value === "qr") startQrCountdown();
+  } finally {
+    authBusy.value = false;
+  }
+}
+
 async function sendCode() {
   if (!authTarget.value) return;
   authError.value = "";
+  authViaQr.value = false;
   authBusy.value = true;
   try {
     const res = await accountsApi.requestCode(authTarget.value.id);
@@ -5098,6 +5428,25 @@ async function verifyCode() {
 }
 
 async function verify2fa() {
+  if (authViaQr.value) {
+    if (!qrSessionId.value) return;
+    authError.value = "";
+    authBusy.value = true;
+    try {
+      await accountsApi.submitQrPassword(qrSessionId.value, authPassword.value);
+      resetQrState(false);
+      showAuth.value = false;
+      await load();
+    } catch (err: any) {
+      authError.value = authErrorText(
+        err.response?.data?.error ?? err.message ?? "",
+      );
+    } finally {
+      authBusy.value = false;
+    }
+    return;
+  }
+
   if (!authTarget.value) return;
   authError.value = "";
   authBusy.value = true;
@@ -5899,5 +6248,58 @@ tr.drag-over td {
 
 .bulk-add-item-error {
   color: #ff4d4f;
+}
+
+.auth-method-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.qr-auth-box {
+  text-align: center;
+}
+
+.qr-auth-guide {
+  font-size: 13px;
+  color: #666;
+  margin-bottom: 14px;
+  line-height: 1.5;
+}
+
+.qr-image-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 248px;
+  height: 248px;
+  padding: 4px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+
+.qr-image {
+  width: 240px;
+  height: 240px;
+  display: block;
+}
+
+.qr-loading {
+  font-size: 28px;
+  color: #999;
+}
+
+.qr-status-line {
+  font-size: 13px;
+  color: #555;
+  margin-bottom: 4px;
+}
+
+.qr-expire-hint {
+  font-size: 12px;
+  color: #888;
+  margin-bottom: 10px;
 }
 </style>

@@ -22,7 +22,13 @@ import {
   verifyPasskeyLogin,
   startPasskeyLogin,
   getSessionDc,
+  startQrLogin,
+  pollQrLogin,
+  submitQrPassword,
+  cancelQrLogin,
+  consumeQrLogin,
   type PasswordInfo,
+  type QrAuthUser,
 } from "../auth/tgAuth";
 import { checkSpamStatus } from "../jobs/checkin";
 import { generateProfiles } from "../jobs/profileGen";
@@ -641,6 +647,319 @@ router.post("/import", (req, res) => {
     }
   })();
   res.json({ imported, skipped });
+});
+
+// ── Telegram QR code login ───────────────────────────────────────────────────
+
+type QrPendingMeta =
+  | { mode: "existing"; accountId: number; createdAt: number }
+  | {
+      mode: "create";
+      name: string;
+      apiId: number | null;
+      apiHash: string | null;
+      proxyId: string | null;
+      appClientId: string | null;
+      notes: string | null;
+      createdAt: number;
+    };
+
+const qrPendingMeta = new Map<string, QrPendingMeta>();
+const QR_META_TTL_MS = 20 * 60_000;
+
+function pruneQrMeta(now = Date.now()): void {
+  for (const [id, meta] of qrPendingMeta) {
+    if (now - meta.createdAt >= QR_META_TTL_MS) qrPendingMeta.delete(id);
+  }
+}
+
+function phoneDigits(raw: string | null | undefined): string {
+  return String(raw ?? "").replace(/\D/g, "");
+}
+
+function formatTgPhone(raw: string | null | undefined): string {
+  const digits = phoneDigits(raw);
+  return digits ? `+${digits}` : "";
+}
+
+class QrCompleteError extends Error {
+  status: number;
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function completeQrAuth(
+  qrId: string,
+  session: string,
+  user: QrAuthUser,
+): ReturnType<typeof toJson> {
+  const meta = qrPendingMeta.get(qrId);
+  if (!meta) {
+    consumeQrLogin(qrId);
+    throw new QrCompleteError(404, "QR login session not found or expired");
+  }
+
+  const scannedPhone = formatTgPhone(user.phone);
+  const scannedDigits = phoneDigits(user.phone);
+  const displayName =
+    [user.firstName, user.lastName].filter(Boolean).join(" ") || null;
+  const username = user.username ?? null;
+
+  if (meta.mode === "existing") {
+    const account = loadAccount(meta.accountId);
+    if (!account) {
+      consumeQrLogin(qrId);
+      qrPendingMeta.delete(qrId);
+      throw new QrCompleteError(404, "Account not found");
+    }
+
+    const expectedDigits = phoneDigits(account.phone_number);
+    if (expectedDigits && scannedDigits && expectedDigits !== scannedDigits) {
+      consumeQrLogin(qrId);
+      qrPendingMeta.delete(qrId);
+      throw new QrCompleteError(
+        400,
+        `QR_PHONE_MISMATCH:${scannedPhone}:${account.phone_number}`,
+        "QR_PHONE_MISMATCH",
+      );
+    }
+
+    db.prepare(
+      "UPDATE tg_accounts SET auth_status = 'authenticated', session_string = ?, phone_number = COALESCE(NULLIF(phone_number, ''), ?), tg_display_name = ?, tg_username = ? WHERE id = ?",
+    ).run(
+      encryptSecret(session),
+      scannedPhone || account.phone_number,
+      displayName,
+      username,
+      account.id,
+    );
+    consumeQrLogin(qrId);
+    qrPendingMeta.delete(qrId);
+    return toJson(loadAccount(account.id) as AccountRow);
+  }
+
+  // Create mode: check if an account with the same phone number already exists
+  if (scannedDigits) {
+    const existingRows = db
+      .prepare("SELECT id, phone_number, auth_status FROM tg_accounts")
+      .all() as Array<{ id: number; phone_number: string; auth_status: string }>;
+    const matched = existingRows.find(
+      (r) => phoneDigits(r.phone_number) === scannedDigits,
+    );
+    if (matched) {
+      if (matched.auth_status === "authenticated") {
+        consumeQrLogin(qrId);
+        qrPendingMeta.delete(qrId);
+        throw new QrCompleteError(
+          409,
+          `QR_ACCOUNT_EXISTS:${scannedPhone}`,
+          "QR_ACCOUNT_EXISTS",
+        );
+      }
+      db.prepare(
+        "UPDATE tg_accounts SET auth_status = 'authenticated', session_string = ?, tg_display_name = ?, tg_username = ? WHERE id = ?",
+      ).run(encryptSecret(session), displayName, username, matched.id);
+      consumeQrLogin(qrId);
+      qrPendingMeta.delete(qrId);
+      return toJson(loadAccount(matched.id) as AccountRow);
+    }
+  }
+
+  const maxRow = db
+    .prepare("SELECT COALESCE(MAX(sort_order), 0) AS m FROM tg_accounts")
+    .get() as { m: number };
+  const accountName =
+    meta.name.trim() ||
+    displayName ||
+    (username ? `@${username}` : "") ||
+    scannedPhone ||
+    "Telegram";
+  const phoneNumber =
+    scannedPhone || (username ? `@${username}` : "unknown");
+
+  const info = db
+    .prepare(
+      "INSERT INTO tg_accounts (name, phone_number, api_id, api_hash, session_string, auth_status, proxy_id, app_client_id, sort_order, tg_display_name, tg_username, notes) VALUES (?, ?, ?, ?, ?, 'authenticated', ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      accountName,
+      phoneNumber,
+      meta.apiId,
+      encryptSecret(meta.apiHash),
+      encryptSecret(session),
+      meta.proxyId,
+      meta.appClientId,
+      maxRow.m + 1,
+      displayName,
+      username,
+      meta.notes,
+    );
+
+  consumeQrLogin(qrId);
+  qrPendingMeta.delete(qrId);
+  return toJson(loadAccount(info.lastInsertRowid) as AccountRow);
+}
+
+router.post("/auth/qr/start", async (req, res) => {
+  pruneQrMeta();
+  const {
+    accountId,
+    name,
+    apiId: bodyApiId,
+    apiHash: bodyApiHash,
+    proxyId,
+    appClientId,
+    notes,
+  } = req.body as {
+    accountId?: number;
+    name?: string;
+    apiId?: number | string;
+    apiHash?: string;
+    proxyId?: string | null;
+    appClientId?: string | null;
+    notes?: string | null;
+  };
+
+  try {
+    if (accountId != null) {
+      const account = loadAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: "Not found" });
+        return;
+      }
+      const { apiId, apiHash } = resolveApiCredentials(account);
+      const proxy = parseTgProxy(resolveProxyUrl(account.proxy_id));
+      const deviceParams = resolveAppClientParams(
+        account.id,
+        account.app_client_id,
+      );
+      const started = await startQrLogin({
+        accountId: account.id,
+        apiId,
+        apiHash,
+        proxy,
+        deviceParams,
+      });
+      qrPendingMeta.set(started.qrId, {
+        mode: "existing",
+        accountId: account.id,
+        createdAt: Date.now(),
+      });
+      res.json(started);
+      return;
+    }
+
+    const parsedApiId = bodyApiId ? Number(bodyApiId) : null;
+    const trimmedApiHash = bodyApiHash?.trim() || null;
+    const ownCreds =
+      parsedApiId && trimmedApiHash
+        ? { apiId: parsedApiId, apiHash: trimmedApiHash }
+        : null;
+    const creds = ownCreds ?? getDefaultTgApiCredentials();
+    if (!creds?.apiId || !creds?.apiHash) {
+      res.status(400).json({
+        error:
+          "apiId and apiHash are required (or configure global defaults in Settings)",
+      });
+      return;
+    }
+
+    const proxy = parseTgProxy(resolveProxyUrl(proxyId));
+    // Only resolve deviceParams when an explicit appClientId is chosen;
+    // avoids persisting a random assignment under a dummy accountId=0.
+    const deviceParams = appClientId
+      ? resolveAppClientParams(0, appClientId)
+      : undefined;
+
+    const started = await startQrLogin({
+      apiId: creds.apiId,
+      apiHash: creds.apiHash,
+      proxy,
+      deviceParams,
+    });
+    qrPendingMeta.set(started.qrId, {
+      mode: "create",
+      name: name ?? "",
+      apiId: ownCreds ? parsedApiId : null,
+      apiHash: ownCreds ? trimmedApiHash : null,
+      proxyId: proxyId || null,
+      appClientId: appClientId || null,
+      notes: notes || null,
+      createdAt: Date.now(),
+    });
+    res.json(started);
+  } catch (err: any) {
+    if (rpcBadRequest(res, err, "auth/qr/start")) return;
+    internalError(res, err, "auth/qr/start");
+  }
+});
+
+router.get("/auth/qr/:qrId", async (req, res) => {
+  const { qrId } = req.params;
+  const force = req.query.refresh === "1" || req.query.refresh === "true";
+  try {
+    const result = await pollQrLogin(qrId, force);
+    if (result.status === "authorized") {
+      const account = completeQrAuth(qrId, result.session, result.user);
+      res.json({ status: "done", account });
+      return;
+    }
+    if (result.status === "error") {
+      consumeQrLogin(qrId);
+      qrPendingMeta.delete(qrId);
+      res.json(result);
+      return;
+    }
+    res.json(result);
+  } catch (err: any) {
+    if (err instanceof QrCompleteError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    if (err?.message?.includes("not found or expired")) {
+      qrPendingMeta.delete(qrId);
+      res.status(404).json({ error: err.message });
+      return;
+    }
+    if (rpcBadRequest(res, err, "auth/qr/poll")) return;
+    internalError(res, err, "auth/qr/poll");
+  }
+});
+
+router.post("/auth/qr/:qrId/password", async (req, res) => {
+  const { qrId } = req.params;
+  const { password } = req.body as { password?: string };
+  if (!password) {
+    res.status(400).json({ error: "password is required" });
+    return;
+  }
+  try {
+    const { session, user } = await submitQrPassword(qrId, password);
+    const account = completeQrAuth(qrId, session, user);
+    res.json({ status: "done", account });
+  } catch (err: any) {
+    if (err instanceof QrCompleteError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    if (err?.message?.includes("No pending 2FA")) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    if (rpcBadRequest(res, err, "auth/qr/password")) return;
+    internalError(res, err, "auth/qr/password");
+  }
+});
+
+router.post("/auth/qr/:qrId/cancel", async (req, res) => {
+  const { qrId } = req.params;
+  qrPendingMeta.delete(qrId);
+  await cancelQrLogin(qrId).catch(() => undefined);
+  res.json({ ok: true });
 });
 
 router.put("/:id", (req, res) => {

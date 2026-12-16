@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { TelegramClient, Api, Logger } from "telegram";
 import { LogLevel } from "telegram/extensions/Logger";
 import { StringSession } from "telegram/sessions";
@@ -57,6 +58,12 @@ export function sweepPendingAuth(now = Date.now()): number {
   for (const [accountId, entry] of pending) {
     if (now - entry.startedAt < PENDING_AUTH_TTL_MS) continue;
     pending.delete(accountId);
+    entry.client.destroy().catch(() => undefined);
+    dropped++;
+  }
+  for (const [qrId, entry] of pendingQr) {
+    if (now - entry.startedAt < PENDING_AUTH_TTL_MS) continue;
+    pendingQr.delete(qrId);
     entry.client.destroy().catch(() => undefined);
     dropped++;
   }
@@ -830,4 +837,343 @@ export async function startPasskeyLogin(
     await client.destroy().catch(() => undefined);
     throw err;
   }
+}
+
+// ── QR code login ─────────────────────────────────────────────────────────────
+
+export type QrAuthUser = {
+  firstName: string;
+  lastName?: string;
+  username?: string;
+  phone?: string;
+};
+
+export type QrAuthPollResult =
+  | { status: "pending"; qrUrl: string; expiresAt: number }
+  | { status: "2fa"; hint: string | null }
+  | { status: "authorized"; session: string; user: QrAuthUser }
+  | { status: "error"; error: string };
+
+type PendingQrAuth = {
+  id: string;
+  accountId?: number;
+  client: TelegramClient;
+  apiId: number;
+  apiHash: string;
+  status: "pending" | "2fa" | "authorized" | "error";
+  qrUrl: string;
+  expiresAt: number;
+  hint: string | null;
+  session?: string;
+  user?: QrAuthUser;
+  error?: string;
+  startedAt: number;
+  checking: Promise<void> | null;
+};
+
+const pendingQr = new Map<string, PendingQrAuth>();
+const QR_REFRESH_MARGIN_MS = 5_000;
+
+function tokenToQrUrl(token: Buffer | Uint8Array): string {
+  return `tg://login?token=${Buffer.from(token).toString("base64url")}`;
+}
+
+function extractQrUser(raw: unknown): QrAuthUser {
+  const u = (raw ?? {}) as {
+    firstName?: string;
+    lastName?: string;
+    username?: string;
+    phone?: string;
+  };
+  return {
+    firstName: u.firstName ?? "",
+    lastName: u.lastName || undefined,
+    username: u.username || undefined,
+    phone: u.phone || undefined,
+  };
+}
+
+async function resolveAuthUser(
+  client: TelegramClient,
+  authResult: unknown,
+): Promise<QrAuthUser> {
+  const fromAuth = (authResult as { user?: unknown } | null)?.user;
+  if (fromAuth && (fromAuth as { className?: string }).className !== "UserEmpty") {
+    return extractQrUser(fromAuth);
+  }
+  try {
+    const me = await client.getMe();
+    return extractQrUser(me);
+  } catch {
+    return { firstName: "" };
+  }
+}
+
+function isClassName(obj: unknown, name: string): boolean {
+  return Boolean(obj && (obj as { className?: string }).className === name);
+}
+
+async function finishQrSuccess(
+  entry: PendingQrAuth,
+  authorization: unknown,
+): Promise<void> {
+  entry.user = await resolveAuthUser(entry.client, authorization);
+  entry.session = entry.client.session.save() as unknown as string;
+  entry.status = "authorized";
+  entry.startedAt = Date.now();
+  await entry.client.destroy().catch(() => undefined);
+}
+
+async function checkQrToken(entry: PendingQrAuth, force: boolean): Promise<void> {
+  if (entry.status !== "pending") return;
+  if (entry.checking) {
+    await entry.checking;
+    return;
+  }
+  if (!force && Date.now() < entry.expiresAt - QR_REFRESH_MARGIN_MS) return;
+
+  const task = (async () => {
+    try {
+      const res: any = await withTimeout(
+        entry.client.invoke(
+          new Api.auth.ExportLoginToken({
+            apiId: entry.apiId,
+            apiHash: entry.apiHash,
+            exceptIds: [],
+          }),
+        ),
+        REQUEST_CODE_TIMEOUT_MS,
+        "exportLoginToken",
+      );
+
+      if (
+        (Api.auth?.LoginToken && res instanceof Api.auth.LoginToken) ||
+        isClassName(res, "auth.LoginToken")
+      ) {
+        entry.qrUrl = tokenToQrUrl(res.token);
+        entry.expiresAt = Number(res.expires) * 1000;
+        return;
+      }
+
+      if (
+        (Api.auth?.LoginTokenMigrateTo &&
+          res instanceof Api.auth.LoginTokenMigrateTo) ||
+        isClassName(res, "auth.LoginTokenMigrateTo")
+      ) {
+        await withTimeout(
+          (entry.client as any)._switchDC(res.dcId),
+          REQUEST_CODE_TIMEOUT_MS,
+          "switchDC",
+        );
+        const migrated: any = await withTimeout(
+          entry.client.invoke(
+            new Api.auth.ImportLoginToken({ token: res.token }),
+          ),
+          REQUEST_CODE_TIMEOUT_MS,
+          "importLoginToken",
+        );
+        if (
+          (Api.auth?.LoginTokenSuccess &&
+            migrated instanceof Api.auth.LoginTokenSuccess) ||
+          isClassName(migrated, "auth.LoginTokenSuccess")
+        ) {
+          await finishQrSuccess(entry, migrated.authorization);
+          return;
+        }
+        throw new Error(
+          `Unexpected QR migration result: ${migrated?.className ?? "unknown"}`,
+        );
+      }
+
+      if (
+        (Api.auth?.LoginTokenSuccess &&
+          res instanceof Api.auth.LoginTokenSuccess) ||
+        isClassName(res, "auth.LoginTokenSuccess")
+      ) {
+        await finishQrSuccess(entry, res.authorization);
+        return;
+      }
+
+      throw new Error(
+        `Unexpected QR login result: ${res?.className ?? "unknown"}`,
+      );
+    } catch (err: any) {
+      const msg: string = err?.errorMessage ?? err?.message ?? "";
+      if (msg.includes("SESSION_PASSWORD_NEEDED")) {
+        let hint: string | null = null;
+        try {
+          const pwd = await entry.client.invoke(new Api.account.GetPassword());
+          hint = pwd.hint ?? null;
+        } catch {
+          hint = null;
+        }
+        entry.hint = hint;
+        entry.status = "2fa";
+        entry.startedAt = Date.now();
+        return;
+      }
+      entry.status = "error";
+      entry.error = msg || "QR login failed";
+      await entry.client.destroy().catch(() => undefined);
+    }
+  })();
+
+  entry.checking = task;
+  try {
+    await task;
+  } finally {
+    if (entry.checking === task) entry.checking = null;
+  }
+}
+
+export async function startQrLogin(opts: {
+  accountId?: number;
+  apiId: number;
+  apiHash: string;
+  proxy?: TgProxy;
+  deviceParams?: TgDeviceParams;
+}): Promise<{ qrId: string; qrUrl: string; expiresAt: number }> {
+  if (opts.accountId != null) {
+    await cancelPendingAuth(opts.accountId);
+    for (const [id, existing] of pendingQr) {
+      if (existing.accountId === opts.accountId) {
+        pendingQr.delete(id);
+        await existing.client.destroy().catch(() => undefined);
+      }
+    }
+  }
+
+  const client = new TelegramClient(
+    new StringSession(""),
+    opts.apiId,
+    opts.apiHash,
+    {
+      connectionRetries: 3,
+      baseLogger: new Logger(LogLevel.NONE),
+      ...(opts.proxy ? { proxy: opts.proxy } : {}),
+      ...(opts.deviceParams ?? {}),
+    },
+  );
+
+  try {
+    await withTimeout(client.connect(), REQUEST_CODE_TIMEOUT_MS, "connect");
+    const res: any = await withTimeout(
+      client.invoke(
+        new Api.auth.ExportLoginToken({
+          apiId: opts.apiId,
+          apiHash: opts.apiHash,
+          exceptIds: [],
+        }),
+      ),
+      REQUEST_CODE_TIMEOUT_MS,
+      "exportLoginToken",
+    );
+
+    if (
+      !(
+        (Api.auth?.LoginToken && res instanceof Api.auth.LoginToken) ||
+        isClassName(res, "auth.LoginToken")
+      )
+    ) {
+      throw new Error(
+        `Unexpected initial QR token response: ${res?.className ?? "unknown"}`,
+      );
+    }
+
+    const qrId = crypto.randomUUID();
+    const entry: PendingQrAuth = {
+      id: qrId,
+      accountId: opts.accountId,
+      client,
+      apiId: opts.apiId,
+      apiHash: opts.apiHash,
+      status: "pending",
+      qrUrl: tokenToQrUrl(res.token),
+      expiresAt: Number(res.expires) * 1000,
+      hint: null,
+      startedAt: Date.now(),
+      checking: null,
+    };
+
+    pendingQr.set(qrId, entry);
+
+    if (typeof (client as any).addEventHandler === "function") {
+      client.addEventHandler((update: unknown) => {
+        if (
+          (Api.UpdateLoginToken && update instanceof Api.UpdateLoginToken) ||
+          isClassName(update, "UpdateLoginToken")
+        ) {
+          void checkQrToken(entry, true);
+        }
+      });
+    }
+
+    return { qrId, qrUrl: entry.qrUrl, expiresAt: entry.expiresAt };
+  } catch (err) {
+    await client.destroy().catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function pollQrLogin(
+  qrId: string,
+  force = false,
+): Promise<QrAuthPollResult> {
+  const entry = pendingQr.get(qrId);
+  if (!entry) {
+    throw new Error("QR login session not found or expired");
+  }
+
+  if (entry.status === "pending") {
+    await checkQrToken(entry, force);
+  }
+
+  if (entry.status === "pending") {
+    return { status: "pending", qrUrl: entry.qrUrl, expiresAt: entry.expiresAt };
+  }
+  if (entry.status === "2fa") {
+    return { status: "2fa", hint: entry.hint };
+  }
+  if (entry.status === "authorized") {
+    return {
+      status: "authorized",
+      session: entry.session!,
+      user: entry.user ?? { firstName: "" },
+    };
+  }
+  return { status: "error", error: entry.error ?? "QR login failed" };
+}
+
+export async function submitQrPassword(
+  qrId: string,
+  password: string,
+): Promise<{ session: string; user: QrAuthUser }> {
+  const entry = pendingQr.get(qrId);
+  if (!entry || entry.status !== "2fa") {
+    throw new Error("No pending 2FA for this QR login session");
+  }
+
+  const { computeCheck } = await import("telegram/Password");
+  const passwordInfo = await entry.client.invoke(new Api.account.GetPassword());
+  const passwordSrp = await computeCheck(passwordInfo, password);
+  const auth = await entry.client.invoke(
+    new Api.auth.CheckPassword({ password: passwordSrp }),
+  );
+
+  await finishQrSuccess(entry, auth);
+  return { session: entry.session!, user: entry.user! };
+}
+
+export async function cancelQrLogin(qrId: string): Promise<void> {
+  const entry = pendingQr.get(qrId);
+  if (!entry) return;
+  pendingQr.delete(qrId);
+  await entry.client.destroy().catch(() => undefined);
+}
+
+export function consumeQrLogin(qrId: string): void {
+  const entry = pendingQr.get(qrId);
+  if (!entry) return;
+  pendingQr.delete(qrId);
+  entry.client.destroy().catch(() => undefined);
 }

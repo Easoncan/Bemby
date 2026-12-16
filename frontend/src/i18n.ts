@@ -107,6 +107,19 @@ const zh = {
     labelTwoFa: "二步验证密码",
     sendCode: "发送验证码",
     sending: "发送中...",
+    qrLoginBtn: "扫码登录",
+    qrAddTitle: "扫码登录添加账户",
+    qrStartBtn: "生成二维码",
+    qrStarting: "正在连接 Telegram...",
+    qrScanGuide:
+      "在手机 Telegram 中打开「设置 → 设备 → 链接桌面设备」，扫描下方二维码。",
+    qrWaiting: "等待手机扫码确认...",
+    qrExpiresIn: "二维码约 {s} 秒后自动刷新",
+    qrRefreshBtn: "刷新二维码",
+    qrNameOptional: "账户名称（可选，留空自动使用 TG 昵称）",
+    qrTwoFaHint: "密码提示",
+    qrPhoneMismatch: "扫码的 Telegram 手机号与当前账户不匹配，请使用对应账号扫码。",
+    qrAccountExists: "该手机号对应的已认证账户已存在，请直接在列表中管理或重新认证。",
     codeViaApp:
       "验证码已发送到您的 Telegram 应用。如未收到，请点击通过短信发送。",
     resendSms: "改用短信",
@@ -1564,6 +1577,21 @@ const en: typeof zh = {
     labelTwoFa: "2FA Password",
     sendCode: "Send Verification Code",
     sending: "Sending...",
+    qrLoginBtn: "QR Login",
+    qrAddTitle: "Add Account via QR Code",
+    qrStartBtn: "Generate QR Code",
+    qrStarting: "Connecting to Telegram...",
+    qrScanGuide:
+      "Open Telegram on your phone, go to Settings → Devices → Link Desktop Device, and scan this QR code.",
+    qrWaiting: "Waiting for scan confirmation...",
+    qrExpiresIn: "QR code refreshes in ~{s}s",
+    qrRefreshBtn: "Refresh QR",
+    qrNameOptional: "Account name (optional, defaults to TG display name)",
+    qrTwoFaHint: "Password hint",
+    qrPhoneMismatch:
+      "Scanned Telegram account does not match this account's phone number.",
+    qrAccountExists:
+      "An authenticated account with this phone number already exists.",
     codeViaApp:
       "Code sent to your Telegram app. If you don't receive it, click to resend via SMS.",
     resendSms: "Resend via SMS",

@@ -997,6 +997,43 @@ export const accountsApi = {
     api
       .post<{ step: string }>(`/accounts/${id}/auth/verify`, data)
       .then((r) => r.data),
+  startQrLogin: (data: {
+    accountId?: number;
+    name?: string;
+    apiId?: number;
+    apiHash?: string;
+    proxyId?: string | null;
+    appClientId?: string | null;
+    notes?: string | null;
+  }) =>
+    api
+      .post<{ qrId: string; qrUrl: string; expiresAt: number }>(
+        "/accounts/auth/qr/start",
+        data,
+      )
+      .then((r) => r.data),
+  pollQrLogin: (qrId: string, refresh = false) =>
+    api
+      .get<
+        | { status: "pending"; qrUrl: string; expiresAt: number }
+        | { status: "2fa"; hint: string | null }
+        | { status: "done"; account: Account }
+        | { status: "error"; error: string }
+      >(`/accounts/auth/qr/${encodeURIComponent(qrId)}`, {
+        params: refresh ? { refresh: "1" } : undefined,
+      })
+      .then((r) => r.data),
+  submitQrPassword: (qrId: string, password: string) =>
+    api
+      .post<{ status: "done"; account: Account }>(
+        `/accounts/auth/qr/${encodeURIComponent(qrId)}/password`,
+        { password },
+      )
+      .then((r) => r.data),
+  cancelQrLogin: (qrId: string) =>
+    api
+      .post<{ ok: true }>(`/accounts/auth/qr/${encodeURIComponent(qrId)}/cancel`)
+      .then((r) => r.data),
   checkStatus: (id: number) =>
     api
       .post<TgAccountStatus>(`/accounts/${id}/check-status`)

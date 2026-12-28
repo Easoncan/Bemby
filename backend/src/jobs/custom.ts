@@ -44,6 +44,13 @@ import {
   type WebButton,
 } from "../tg/miniApp";
 import { resolvePeerTarget } from "../tg/peerTarget";
+import {
+  connectClientWithTimeout,
+  runTgCall,
+  safeDestroyClient,
+  TG_CONNECT_TIMEOUT_MS,
+  TG_RPC_TIMEOUT_MS,
+} from "../tg/tgTimeout";
 import { cfMaxCandidates, cfProxyCandidatesFor, rememberCfProxy } from "../tg/proxyProviders";
 import { cfTuning } from "./cfTuning";
 import type { CustomAction, CustomConfig, CustomStepLog } from "../types";
@@ -248,7 +255,12 @@ async function waitForButtonsInChat(
   signal?: AbortSignal,
   minId = 0,
 ): Promise<Api.Message[]> {
-  const chatPeerId = await client.getPeerId(chat);
+  const chatPeerId = await runTgCall(
+    () => client.getPeerId(chat),
+    "getPeerId",
+    signal,
+    Math.min(Math.max(1000, maxMs), TG_RPC_TIMEOUT_MS),
+  );
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -454,7 +466,12 @@ async function waitForReply(
   signal?: AbortSignal,
   minId = 0,
 ): Promise<Api.Message[]> {
-  const botPeerId = await client.getPeerId(fromUsername);
+  const botPeerId = await runTgCall(
+    () => client.getPeerId(fromUsername),
+    "getPeerId",
+    signal,
+    Math.min(Math.max(1000, maxMs), TG_RPC_TIMEOUT_MS),
+  );
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -587,7 +604,12 @@ async function waitForButtonsMessage(
   minId = 0,
   excludeId?: number,
 ): Promise<Api.Message[]> {
-  const botPeerId = await client.getPeerId(fromUsername);
+  const botPeerId = await runTgCall(
+    () => client.getPeerId(fromUsername),
+    "getPeerId",
+    signal,
+    Math.min(Math.max(1000, maxMs), TG_RPC_TIMEOUT_MS),
+  );
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -738,7 +760,31 @@ export async function runCustom(
   }
   const usesWorkflow = !!config.maxWaitMs || [...(config.actions ?? []), ...(config.finallyActions ?? [])]
     .some((a) => a.type === "web_open" || a.type === "web_steps" || a.type === "set_variable");
-  const deadline = usesWorkflow ? Date.now() + (config.maxWaitMs && config.maxWaitMs > 0 ? config.maxWaitMs : 300_000) : Infinity;
+  const computeDefaultBudgetMs = (): number => {
+    const actionsBudget = (config.actions ?? []).reduce((sum, a) => {
+      const stepWait =
+        "maxWaitMs" in a && typeof a.maxWaitMs === "number" && a.maxWaitMs > 0
+          ? a.maxWaitMs
+          : "waitMs" in a && typeof a.waitMs === "number" && a.waitMs > 0
+            ? a.waitMs
+            : a.type === "open_mini_app" || a.type === "open_mini_app_url" || a.type === "open_bot_menu_app" || a.type === "open_url"
+              ? 300_000
+              : 30_000;
+      const retries =
+        "maxRetries" in a && typeof a.maxRetries === "number" && a.maxRetries > 1
+          ? Math.floor(a.maxRetries)
+          : 1;
+      return sum + stepWait * retries;
+    }, 0);
+    return Math.min(15 * 60_000, Math.max(300_000, actionsBudget * jobMaxRetries + 120_000));
+  };
+  const totalBudgetMs =
+    config.maxWaitMs && config.maxWaitMs > 0
+      ? config.maxWaitMs
+      : usesWorkflow
+        ? 300_000
+        : computeDefaultBudgetMs();
+  const deadline = Date.now() + totalBudgetMs;
   let runtime = new WorkflowContext(deadline, signal);
 
   const missing = stepNeedingBot(config.actions ?? [], botUsername);
@@ -774,8 +820,16 @@ export async function runCustom(
   );
 
   try {
-    if (usesWorkflow) await within(() => client.connect(), deadline, signal);
-    else await client.connect();
+    // If a run with finallyActions starts already-aborted, still allow a bounded
+    // connect so the cleanup pass can restore the account (e.g. clearing bio).
+    const connectForCleanupOnly =
+      Boolean(signal?.aborted) && (config.finallyActions?.length ?? 0) > 0;
+    await connectClientWithTimeout(
+      client,
+      connectForCleanupOnly ? undefined : signal,
+      TG_CONNECT_TIMEOUT_MS,
+      connectForCleanupOnly ? Date.now() + TG_CONNECT_TIMEOUT_MS : deadline,
+    );
 
     let lastJobError: unknown = null;
 
@@ -878,7 +932,11 @@ export async function runCustom(
             const action = Object.fromEntries(Object.entries(actions[i]).map(([key, value]) => [
               key, ["steps", "content", "url", "when", "id", "saveAs"].includes(key) ? value : runtime.render(value),
             ])) as CustomAction;
-            if ("maxWaitMs" in action && Number.isFinite(runtime.deadline))
+            if (
+              "maxWaitMs" in action &&
+              Number.isFinite(runtime.deadline) &&
+              (usesWorkflow || (typeof action.maxWaitMs === "number" && action.maxWaitMs > 0))
+            )
               action.maxWaitMs = Math.max(1, Math.min(action.maxWaitMs || 120_000, runtime.deadline - Date.now()));
             switch (action.type) {
               case "web_open":
@@ -988,14 +1046,18 @@ export async function runCustom(
                 }
                 const expanded = runtime.render(expandCommand(content));
                 step.label = runtime.redact(`Send: "${expanded}"`);
-                const sentCmd = await within(() => client.sendMessage(botUsername, {
-                  message: expanded,
-                }), runtime.deadline, runtime.signal);
+                const sentCmd = await runTgCall(
+                  () => client.sendMessage(botUsername, { message: expanded }),
+                  "sendMessage",
+                  runtime.signal,
+                  TG_RPC_TIMEOUT_MS,
+                  runtime.deadline,
+                );
                 lastMessages = [];
                 lastButtonsMsg = null;
                 sendAnchor = anchorFromSent(sentCmd);
                 if (action.id) runtime.messages.set(action.id, {
-                  msgId: sentCmd.id, peerId: await within(() => client.getPeerId(botUsername), runtime.deadline, runtime.signal),
+                  msgId: sentCmd.id, peerId: await runTgCall(() => client.getPeerId(botUsername), "getPeerId", runtime.signal, TG_RPC_TIMEOUT_MS, runtime.deadline),
                 });
                 step.result = "Sent";
                 break;
@@ -1038,12 +1100,16 @@ export async function runCustom(
                 }
                 const expanded = runtime.render(expandCommand(content));
                 step.label = runtime.redact(`Send to ${contact}: "${expanded}"`);
-                const sentContact = await within(() => client.sendMessage(entity, {
-                  message: expanded,
-                }), runtime.deadline, runtime.signal);
+                const sentContact = await runTgCall(
+                  () => client.sendMessage(entity, { message: expanded }),
+                  "sendMessage",
+                  runtime.signal,
+                  TG_RPC_TIMEOUT_MS,
+                  runtime.deadline,
+                );
                 contactAnchors.set(contact, anchorFromSent(sentContact));
                 if (action.id) runtime.messages.set(action.id, {
-                  msgId: sentContact.id, peerId: await within(() => client.getPeerId(entity), runtime.deadline, runtime.signal),
+                  msgId: sentContact.id, peerId: await runTgCall(() => client.getPeerId(entity), "getPeerId", runtime.signal, TG_RPC_TIMEOUT_MS, runtime.deadline),
                 });
                 step.result = "Sent";
                 break;
@@ -1121,19 +1187,32 @@ export async function runCustom(
                     `Bio is ${about.length} characters; Telegram allows 70 (140 with Premium)`,
                   );
                 }
-                const me = (await client.getMe()) as Api.User;
+                const me = (await runTgCall(
+                  () => client.getMe(),
+                  "getMe",
+                  runtime.signal,
+                  TG_RPC_TIMEOUT_MS,
+                  runtime.deadline,
+                )) as Api.User;
                 if (!me || !me.firstName) {
                   throw new Error(
                     "This account has no first name, and Telegram will not accept a profile " +
                       "update without one.",
                   );
                 }
-                await client.invoke(
-                  new Api.account.UpdateProfile({
-                    firstName: me.firstName,
-                    lastName: me.lastName ?? "",
-                    about,
-                  }),
+                await runTgCall(
+                  () =>
+                    client.invoke(
+                      new Api.account.UpdateProfile({
+                        firstName: me.firstName,
+                        lastName: me.lastName ?? "",
+                        about,
+                      }),
+                    ),
+                  "UpdateProfile",
+                  runtime.signal,
+                  TG_RPC_TIMEOUT_MS,
+                  runtime.deadline,
                 );
                 step.result = about ? `Bio set to "${shown}"` : "Bio cleared";
                 break;
@@ -1262,8 +1341,20 @@ export async function runCustom(
                   useExactMatch = false;
                 }
 
-                const peer = await client.getInputEntity(botUsername);
-                const botPeerId = await client.getPeerId(botUsername);
+                const peer = await runTgCall(
+                  () => client.getInputEntity(botUsername),
+                  "getInputEntity",
+                  runtime.signal,
+                  TG_RPC_TIMEOUT_MS,
+                  runtime.deadline,
+                );
+                const botPeerId = await runTgCall(
+                  () => client.getPeerId(botUsername),
+                  "getPeerId",
+                  runtime.signal,
+                  TG_RPC_TIMEOUT_MS,
+                  runtime.deadline,
+                );
                 let clicked = false;
                 let retryCount = 0;
 
@@ -1409,12 +1500,19 @@ export async function runCustom(
                       let answer: Api.messages.BotCallbackAnswer | null = null;
                       let callbackTimedOut = false;
                       try {
-                        answer = (await client.invoke(
-                          new Api.messages.GetBotCallbackAnswer({
-                            peer,
-                            msgId: buttonsMsg!.id,
-                            data: callbackData,
-                          }),
+                        answer = (await runTgCall(
+                          () =>
+                            client.invoke(
+                              new Api.messages.GetBotCallbackAnswer({
+                                peer,
+                                msgId: buttonsMsg!.id,
+                                data: callbackData,
+                              }),
+                            ),
+                          "GetBotCallbackAnswer",
+                          runtime.signal,
+                          TG_RPC_TIMEOUT_MS,
+                          runtime.deadline,
                         )) as Api.messages.BotCallbackAnswer;
                       } catch (err: any) {
                         // BOT_RESPONSE_TIMEOUT means the click reached the bot but it never
@@ -1807,12 +1905,19 @@ export async function runCustom(
                       let answer: Api.messages.BotCallbackAnswer | null = null;
                       let callbackTimedOut = false;
                       try {
-                        answer = (await client.invoke(
-                          new Api.messages.GetBotCallbackAnswer({
-                            peer,
-                            msgId: buttonsMsg!.id,
-                            data: callbackData,
-                          }),
+                        answer = (await runTgCall(
+                          () =>
+                            client.invoke(
+                              new Api.messages.GetBotCallbackAnswer({
+                                peer,
+                                msgId: buttonsMsg!.id,
+                                data: callbackData,
+                              }),
+                            ),
+                          "GetBotCallbackAnswer",
+                          runtime.signal,
+                          TG_RPC_TIMEOUT_MS,
+                          runtime.deadline,
                         )) as Api.messages.BotCallbackAnswer;
                       } catch (err: any) {
                         // BOT_RESPONSE_TIMEOUT means the click reached the bot but it never
@@ -3027,11 +3132,7 @@ export async function runCustom(
     runtime.sanitize(log);
     await runtime.close();
     // destroy, not disconnect -- only destroy stops the GramJS ping loop (issue #14)
-    try {
-      await client.destroy();
-    } catch {
-      /* ignore */
-    }
+    await safeDestroyClient(client);
   }
 
   return log;

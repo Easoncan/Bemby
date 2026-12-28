@@ -8,7 +8,7 @@ import {
   buildFailureMessage,
   buildSuccessMessage,
 } from "../jobs/notify";
-import { refreshScheduler } from "../scheduler";
+import * as scheduler from "../scheduler";
 import type { Job, TgAccount } from "../types";
 import { registerJob, unregisterJob, registerLiveDetail, clearLiveDetail } from "../jobs/cancellation";
 import { testEmbyConnection } from "../jobs/embywatch";
@@ -326,7 +326,7 @@ router.post("/", (req, res) => {
       "SELECT j.*, a.name AS account_name FROM jobs j LEFT JOIN tg_accounts a ON j.account_id = a.id WHERE j.id = ?",
     )
     .get(result.lastInsertRowid) as JobRow;
-  refreshScheduler();
+  scheduler.refreshScheduler();
   res.status(201).json(rowToJob(row));
 });
 
@@ -408,13 +408,13 @@ router.put("/:id", (req, res) => {
       "SELECT j.*, a.name AS account_name FROM jobs j LEFT JOIN tg_accounts a ON j.account_id = a.id WHERE j.id = ?",
     )
     .get(req.params.id) as JobRow;
-  refreshScheduler();
+  scheduler.refreshScheduler();
   res.json(rowToJob(row));
 });
 
 router.delete("/:id", (req, res) => {
   db.prepare("UPDATE jobs SET retired = datetime('now') WHERE id = ?").run(req.params.id);
-  refreshScheduler();
+  scheduler.refreshScheduler();
   res.status(204).send();
 });
 
@@ -490,6 +490,7 @@ router.post("/:id/run", async (req, res) => {
       } catch (e) {
         console.warn(`[jobs] "${job.name}" last_success_at stamp failed:`, e);
       }
+      scheduler.clearNetworkRetryOnManualSuccess?.(job.id);
       void notifyJobEvent(
         "success",
         buildSuccessMessage(job.name, job.jobType),
@@ -506,7 +507,8 @@ router.post("/:id/run", async (req, res) => {
         "UPDATE job_logs SET status = 'failed', message = ?, detail = ? WHERE id = ?",
       ).run(isCancelled ? "Cancelled" : message, detail, logId);
       if (!isCancelled) {
-        void notifyJobEvent(
+        scheduler.clearNetworkRetryOnManualSuccess?.(job.id);
+      void notifyJobEvent(
           "failed",
           buildFailureMessage(job.name, job.jobType, message),
           account,

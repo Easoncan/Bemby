@@ -22,6 +22,12 @@ export function isJobRunning(logId: number): boolean {
   return registry.has(logId);
 }
 
+/** Returns true if a cancel signal has already been sent for this running logId. */
+export function isJobCancelRequested(logId: number): boolean {
+  const ctrl = registry.get(logId);
+  return Boolean(ctrl?.signal.aborted);
+}
+
 /** Log ids of the runs currently in flight, so a memory spike can be attributed. */
 export function runningLogIds(): number[] {
   return [...registry.keys()];

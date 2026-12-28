@@ -17,6 +17,13 @@ import {
 import { openableButtonUrl, webButtonOf, type WebButton } from '../tg/miniApp';
 import { escapeHtml, safeHref } from '../tg/htmlEscape';
 import { cfProxyCandidatesFor, rememberCfProxy } from '../tg/proxyProviders';
+import {
+  connectClientWithTimeout,
+  runTgCall,
+  safeDestroyClient,
+  TG_MEDIA_DOWNLOAD_TIMEOUT_MS,
+  TG_RPC_TIMEOUT_MS,
+} from '../tg/tgTimeout';
 
 export type CheckinAttemptLog = {
   attempt: number;
@@ -580,11 +587,19 @@ export async function parseMessages(
             (s): s is Api.PhotoSize => s instanceof Api.PhotoSize && s.type === 'm'
           ) ?? photo.sizes[1] ?? photo.sizes[0];
           if (mSize) {
-            const bytes = await client.downloadMedia(m, { thumb: mSize }) as Buffer | undefined;
+            const bytes = await runTgCall(
+              () => client.downloadMedia(m, { thumb: mSize }) as Promise<Buffer | undefined>,
+              'media download',
+              signal,
+              TG_MEDIA_DOWNLOAD_TIMEOUT_MS,
+            );
             if (bytes) images.push(`data:image/jpeg;base64,${bytes.toString('base64')}`);
           }
         }
-      } catch { /* skip image on error */ }
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        /* skip image on error or media DC timeout */
+      }
     }
   }
 
@@ -655,8 +670,8 @@ async function reclickCheckinButton(
         if (btn instanceof Api.KeyboardButtonCallback && ((btn as any).text as string).includes(buttonText)) target = btn;
     if (!target) return '';
 
-    const peer = await client.getInputEntity(botUsername);
-    const botPeerId = await client.getPeerId(botUsername);
+    const peer = await runTgCall(() => client.getInputEntity(botUsername), 'getInputEntity', signal, TG_RPC_TIMEOUT_MS);
+    const botPeerId = await runTgCall(() => client.getPeerId(botUsername), 'getPeerId', signal, TG_RPC_TIMEOUT_MS);
     const editP = waitForBotMessageEdit(client, menu.id, replyTimeoutMs, signal, botPeerId);
     const newP = waitForNewBotMessage(client, botUsername, replyTimeoutMs, signal);
     let answer: Api.messages.BotCallbackAnswer | undefined;
@@ -823,7 +838,7 @@ export async function checkSpamStatus(
     ...(deviceParams ?? {}),
   });
 
-  await client.connect();
+  await connectClientWithTimeout(client);
 
   try {
     // Set up listener BEFORE sending to avoid missing a fast reply
@@ -850,20 +865,20 @@ export async function checkSpamStatus(
       client.addEventHandler(handler, new NewMessage({ fromUsers: [SPAM_BOT] }));
     });
 
-    await client.sendMessage(SPAM_BOT, { message: "/start" });
+    await runTgCall(() => client.sendMessage(SPAM_BOT, { message: "/start" }), "sendMessage");
     const { text: rawMessage, id: replyId } = await replyPromise;
 
     // Mark SpamBot conversation as read so it doesn't show as unread in the chat list
     try {
-      const spamBotEntity = await client.getEntity(SPAM_BOT);
-      await client.invoke(new Api.messages.ReadHistory({ peer: spamBotEntity, maxId: replyId }));
+      const spamBotEntity = await runTgCall(() => client.getEntity(SPAM_BOT), "getEntity");
+      await runTgCall(() => client.invoke(new Api.messages.ReadHistory({ peer: spamBotEntity, maxId: replyId })), "ReadHistory");
     } catch { /* non-critical, ignore */ }
 
     return { spamStatus: parseSpamStatus(rawMessage), rawMessage };
   } finally {
     // destroy, not disconnect -- disconnect leaves the GramJS ping loop running,
     // which pins the client and grows its send queue forever (issue #14)
-    try { await client.destroy(); } catch { /* ignore */ }
+    await safeDestroyClient(client);
   }
 }
 
@@ -904,7 +919,7 @@ export async function runCheckin(
   });
 
   const t_connect = Date.now();
-  await client.connect();
+  await connectClientWithTimeout(client, signal);
   log.connectMs = Date.now() - t_connect;
 
   // Mini App buttons must be signed by Telegram before the page will accept us.
@@ -974,7 +989,7 @@ export async function runCheckin(
     log.commandSent = expandedCommand; // record what was actually sent, not the template
     const replyPromise = waitForBotReply(client, botUsername, replyTimeoutMs, signal);
     const t_send = Date.now();
-    await client.sendMessage(botUsername, { message: expandedCommand });
+    await runTgCall(() => client.sendMessage(botUsername, { message: expandedCommand }), 'sendMessage', signal, TG_RPC_TIMEOUT_MS);
 
     let messages: Api.Message[];
     try {
@@ -1045,8 +1060,8 @@ export async function runCheckin(
       useExactMatch = false;
     }
 
-    const peer = await client.getInputEntity(botUsername);
-    const botPeerId = await client.getPeerId(botUsername);
+    const peer = await runTgCall(() => client.getInputEntity(botUsername), 'getInputEntity', signal, TG_RPC_TIMEOUT_MS);
+    const botPeerId = await runTgCall(() => client.getPeerId(botUsername), 'getPeerId', signal, TG_RPC_TIMEOUT_MS);
     let clicked = false;
     // Set when the checkin completes by opening a web URL behind Cloudflare
     // (e.g. a "我不是机器人" link) rather than by a callback.
@@ -1084,11 +1099,16 @@ export async function runCheckin(
           let answer: Api.messages.BotCallbackAnswer | null = null;
           let callbackTimedOut = false;
           try {
-            answer = await client.invoke(new Api.messages.GetBotCallbackAnswer({
-              peer,
-              msgId: buttonsMsg.id,
-              data: btn.data,
-            })) as Api.messages.BotCallbackAnswer;
+            answer = await runTgCall(
+              () => client.invoke(new Api.messages.GetBotCallbackAnswer({
+                peer,
+                msgId: buttonsMsg.id,
+                data: btn.data,
+              })),
+              'GetBotCallbackAnswer',
+              signal,
+              TG_RPC_TIMEOUT_MS,
+            ) as Api.messages.BotCallbackAnswer;
           } catch (err: any) {
             // BOT_RESPONSE_TIMEOUT means the click reached the bot but it never called
             // answerCallbackQuery -- the check-in may still have registered (the bot edits
@@ -1201,6 +1221,6 @@ export async function runCheckin(
   } finally {
     // GramJS throws TIMEOUT when the update loop stops; always swallow here.
     // destroy, not disconnect -- only destroy stops the ping loop (issue #14)
-    try { await client.destroy(); } catch { /* ignore */ }
+    await safeDestroyClient(client);
   }
 }

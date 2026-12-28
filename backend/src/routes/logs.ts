@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { db } from '../db/database';
-import { cancelJob, isJobRunning, getLiveDetail } from '../jobs/cancellation';
+import * as cancellation from '../jobs/cancellation';
 import { parsePaging, textParam, escapeLike } from './list-query';
 
 const router = Router();
@@ -30,7 +30,7 @@ router.get('/:id', (req, res) => {
     WHERE l.id = ?
   `).get(id) as any;
   if (!row) { res.status(404).json({ error: 'Not found' }); return; }
-  const liveDetail = getLiveDetail(id);
+  const liveDetail = cancellation.getLiveDetail(id);
   res.json({
     id: row.id,
     jobId: row.job_id,
@@ -136,9 +136,18 @@ router.patch('/:id/retire', (req, res) => {
 
 router.post('/:id/cancel', (req, res) => {
   const logId = Number(req.params.id);
-  if (isJobRunning(logId)) {
-    cancelJob(logId);
-    res.json({ message: 'Cancel signal sent' });
+  if (cancellation.isJobRunning(logId)) {
+    if (!cancellation.isJobCancelRequested?.(logId)) {
+      cancellation.cancelJob(logId);
+      res.json({ message: 'Cancel signal sent' });
+      return;
+    }
+    // Cancel was already requested earlier but the run did not exit; force-clear
+    // so a wedged job never traps the UI in 'running' indefinitely.
+    cancellation.unregisterJob?.(logId);
+    cancellation.clearLiveDetail?.(logId);
+    db.prepare("UPDATE job_logs SET status = 'failed', message = 'Force stopped' WHERE id = ? AND status = 'running'").run(logId);
+    res.json({ message: 'Force stopped' });
     return;
   }
   // No live process: the row is likely orphaned after a restart. Force-mark a

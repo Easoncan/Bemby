@@ -19,8 +19,9 @@ import {
   registerLiveDetail,
   clearLiveDetail,
 } from "./jobs/cancellation";
-import { toMinutes, pickNextRun } from "./scheduler-utils";
+import { toMinutes, pickNextRun, pickNetworkRetryRun } from "./scheduler-utils";
 import { collectRunWarnings, completedMessage } from "./jobs/runWarnings";
+import { isNetworkFailure } from "./jobs/networkErrors";
 
 type ScheduleEntry = {
   job: Job;
@@ -29,9 +30,41 @@ type ScheduleEntry = {
   timezone: string;
   nextRun: Date;
   timer: ReturnType<typeof setTimeout>;
+  /** True when this slot is a deferred retry after an underlying network failure. */
+  isNetworkRetry?: boolean;
+};
+
+type NetworkRetryState = {
+  /** Calendar day (yyyy-MM-dd in the job's timezone) this retry streak belongs to. */
+  dayKey: string;
+  attempts: number;
+  tailAttempts: number;
 };
 
 const schedule = new Map<number, ScheduleEntry>();
+const networkRetryState = new Map<number, NetworkRetryState>();
+
+function computeWatchdogTimeoutMs(job: Job): number {
+  if (job.jobType === "autoreg") {
+    try {
+      const cfg = job.config ? JSON.parse(job.config) : {};
+      const listenMin = Math.max(1, Number(cfg?.listenMinutes) || 30);
+      return (listenMin + 5) * 60_000;
+    } catch {
+      return 35 * 60_000;
+    }
+  }
+  if (job.jobType === "embywatch") {
+    try {
+      const cfg = job.config ? JSON.parse(job.config) : {};
+      const playSec = Math.max(60, Number(cfg?.playDuration) || 300);
+      return (playSec + 300) * 1000;
+    } catch {
+      return 15 * 60_000;
+    }
+  }
+  return 16 * 60_000;
+}
 
 /** Node's setTimeout delay is a 32-bit signed int; larger values overflow and
  * fire almost immediately (coerced to 1ms). See issue #25. */
@@ -269,6 +302,9 @@ export async function executeJob(
   await acquireRunSlot();
   const detailLogs: JobDetailLog[] = [];
   let logId: number | bigint | undefined;
+  let networkError = false;
+  let timedOutByWatchdog = false;
+  let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     // Re-fetch job settings so changes made after scheduling take effect
     const freshJob = db
@@ -307,16 +343,43 @@ export async function executeJob(
     const signal = registerJob(Number(logId));
     registerLiveDetail(Number(logId), detailLogs);
 
-    // Re-fetch session in case it was updated since scheduling
-    if (account) {
-      const fresh = db
-        .prepare("SELECT session_string FROM tg_accounts WHERE id = ?")
-        .get(account.id) as any;
-      if (fresh?.session_string)
-        account = { ...account, sessionString: decryptSecret(fresh.session_string) };
+    const watchdogCtrl = new AbortController();
+    const forwardAbort = () => watchdogCtrl.abort();
+    if (signal.aborted) watchdogCtrl.abort();
+    else signal.addEventListener("abort", forwardAbort, { once: true });
+
+    const watchdogMs = computeWatchdogTimeoutMs(job);
+    const runPromise = (async () => {
+      // Re-fetch session in case it was updated since scheduling
+      if (account) {
+        const fresh = db
+          .prepare("SELECT session_string FROM tg_accounts WHERE id = ?")
+          .get(account.id) as any;
+        if (fresh?.session_string)
+          account = { ...account, sessionString: decryptSecret(fresh.session_string) };
+      }
+
+      await runJob(job, account, detailLogs, watchdogCtrl.signal);
+    })();
+    runPromise.catch(() => {});
+
+    try {
+      await Promise.race([
+        runPromise,
+        new Promise<never>((_, reject) => {
+          watchdogTimer = setTimeout(() => {
+            timedOutByWatchdog = true;
+            watchdogCtrl.abort();
+            reject(new Error(`Job execution timed out after ${Math.round(watchdogMs / 1000)}s`));
+          }, watchdogMs);
+          watchdogTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      signal.removeEventListener("abort", forwardAbort);
     }
 
-    await runJob(job, account, detailLogs, signal);
+    networkRetryState.delete(job.id);
     const detail = detailLogs.length ? JSON.stringify(detailLogs) : null;
     // Warnings ride along with a successful run: the job completed, so failing it
     // would be wrong, but the log should say what didn't work.
@@ -345,8 +408,12 @@ export async function executeJob(
       { jobName: job.name, jobType: job.jobType },
     );
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    const isCancelled = message === "Job cancelled";
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const isCancelled = !timedOutByWatchdog && rawMessage === "Job cancelled";
+    const message = timedOutByWatchdog && rawMessage === "Job cancelled"
+      ? "Job execution timed out"
+      : rawMessage;
+    networkError = !isCancelled && (timedOutByWatchdog || isNetworkFailure(err));
     if (logId !== undefined) {
       const detail = detailLogs.length ? JSON.stringify(detailLogs) : null;
       db.prepare(
@@ -364,6 +431,7 @@ export async function executeJob(
       );
     }
   } finally {
+    if (watchdogTimer) clearTimeout(watchdogTimer);
     releaseRunSlot();
     if (logId !== undefined) {
       unregisterJob(Number(logId));
@@ -376,7 +444,14 @@ export async function executeJob(
       .prepare("SELECT enabled FROM jobs WHERE id = ?")
       .get(job.id) as { enabled: number } | undefined;
     if (current?.enabled) {
-      scheduleOne(job, account, resolveRunEveryDays(job.id, job.runEveryDays ?? 1, job.runEveryDaysMax));
+      if (networkError && scheduleNetworkRetry(job, account)) {
+        // Deferred retry armed (hourly, then short-interval tail retries before midnight)
+      } else {
+        networkRetryState.delete(job.id);
+        scheduleOne(job, account, resolveRunEveryDays(job.id, job.runEveryDays ?? 1, job.runEveryDaysMax));
+      }
+    } else {
+      networkRetryState.delete(job.id);
     }
   }
 }
@@ -424,6 +499,86 @@ function scheduleOne(job: Job, account: TgAccount | null, daysAhead = 0): void {
   );
 }
 
+/**
+ * Schedules a deferred retry after an underlying network failure:
+ * +1h while still within today (even past scheduleWindowEnd), then short
+ * minute-spaced retries before midnight. Returns false once today's retries
+ * are exhausted so the caller falls back to the normal next-cycle schedule.
+ */
+function scheduleNetworkRetry(job: Job, account: TgAccount | null): boolean {
+  const timezone = resolveJobTimezone(job.timezone);
+  const todayKey = DateTime.now().setZone(timezone).toFormat("yyyy-MM-dd");
+  const prev = networkRetryState.get(job.id);
+  const state: NetworkRetryState =
+    prev && prev.dayKey === todayKey
+      ? prev
+      : { dayKey: todayKey, attempts: 0, tailAttempts: 0 };
+
+  const occupied = Array.from(schedule.values())
+    .filter((entry) => entry.job.id !== job.id)
+    .map((entry) => entry.nextRun.getTime());
+
+  const pick = pickNetworkRetryRun(timezone, {
+    occupied,
+    gapMinutes: getScheduleGapMinutes(),
+    tailAttemptsUsed: state.tailAttempts,
+  });
+  if (!pick) {
+    networkRetryState.delete(job.id);
+    return false;
+  }
+
+  const nextState: NetworkRetryState = {
+    dayKey: todayKey,
+    attempts: state.attempts + 1,
+    tailAttempts: state.tailAttempts + (pick.phase === "tail" ? 1 : 0),
+  };
+  networkRetryState.set(job.id, nextState);
+
+  const existing = schedule.get(job.id);
+  if (existing) clearTimeout(existing.timer);
+
+  const delayMs = Math.max(0, pick.nextRun.toMillis() - Date.now());
+  let timer!: ReturnType<typeof setTimeout>;
+  armLongTimeout(
+    delayMs,
+    () => executeJob(job, account),
+    (t) => {
+      timer = t;
+      const entry = schedule.get(job.id);
+      if (entry) entry.timer = t;
+    },
+  );
+  schedule.set(job.id, {
+    job,
+    account,
+    timezone,
+    nextRun: pick.nextRun.toJSDate(),
+    timer,
+    isNetworkRetry: true,
+  });
+
+  console.log(
+    `[scheduler] "${job.name}" network retry #${nextState.attempts} (${pick.phase}): ${pick.nextRun.toISO()} (in ${Math.round(delayMs / 60_000)} min)`,
+  );
+  return true;
+}
+
+/**
+ * If a job had a pending network-failure retry and an operator ran it manually
+ * with success, clear the pending retry and advance to its normal next cycle.
+ */
+export function clearNetworkRetryOnManualSuccess(jobId: number): void {
+  const entry = schedule.get(jobId);
+  networkRetryState.delete(jobId);
+  if (!entry?.isNetworkRetry) return;
+  scheduleOne(
+    entry.job,
+    entry.account,
+    resolveRunEveryDays(jobId, entry.job.runEveryDays ?? 1, entry.job.runEveryDaysMax),
+  );
+}
+
 function refreshJobs(): void {
   const eligible = loadEligibleJobs();
   const eligibleIds = new Set(eligible.map((e) => e.job.id));
@@ -433,6 +588,7 @@ function refreshJobs(): void {
     if (!eligibleIds.has(id)) {
       clearTimeout(entry.timer);
       schedule.delete(id);
+      networkRetryState.delete(id);
       console.log(`[scheduler] Unscheduled job ${id}`);
     }
   }
@@ -460,6 +616,7 @@ function refreshJobs(): void {
         existing.job.runEveryDays !== job.runEveryDays ||
         existing.job.runEveryDaysMax !== job.runEveryDaysMax;
       if (scheduleChanged) {
+        networkRetryState.delete(job.id);
         const daysAhead = dailyCheckOn
           ? daysUntilNextRun(job.id, resolvedTz, job.runEveryDays ?? 1, job.runEveryDaysMax)
           : 0;
@@ -564,6 +721,7 @@ export function skipNextRun(jobId: number): { ok: boolean; nextRun?: string } {
     : 1;
   const daysAhead = daysUntilPending + interval;
 
+  networkRetryState.delete(jobId);
   scheduleOne(entry.job, entry.account, daysAhead);
   const nextRun = schedule.get(jobId)?.nextRun.toISOString();
   console.log(`[scheduler] "${entry.job.name}" run skipped by operator; next run: ${nextRun}`);

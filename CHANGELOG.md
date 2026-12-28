@@ -4,6 +4,14 @@ All notable changes to Bemby are documented here.
 
 ---
 
+## v1.0.9
+
+修复网络波动导致的任务永久卡死并新增底层网络失败延迟重试机制：为 Telegram 连接、媒体下载与核心 RPC 调用补充超时、TCP KeepAlive、AbortSignal 响应及 GramJS 导出连接清理，并增加调度器单任务看门狗与二次取消强制终止能力；当任务仅因底层网络/超时问题失败时，自动按每小时重试（即使超出常规时间窗口也继续按小时重试），临近跨天不足 1 小时则切换为间隔 5 分钟的收尾重试（多任务自动错开几分钟依次执行），非网络业务失败不触发重试。
+
+Prevented jobs from hanging indefinitely during network drops and added deferred retries for underlying network failures: added timeouts, TCP keepalive, AbortSignal handling, and GramJS exported-sender cleanup for Telegram connects, media downloads, and RPC calls, plus a scheduler watchdog and force-stop on repeated cancel. Jobs failing due to transport/network/timeout errors now retry hourly throughout the day (including past the regular schedule window), then switch to 5-minute staggered tail retries when less than an hour remains before midnight; non-network business/auth failures remain unaffected.
+
+---
+
 ## v1.0.8
 
 新增 Telegram 二维码扫码登录：支持在账户列表直接「扫码登录」添加新账户（扫码后自动回填手机号、显示名称与用户名），也支持对已有未认证或会话失效的账户通过扫码重新认证。后端基于 MTProto `auth.ExportLoginToken` / `auth.ImportLoginToken` 自动处理跨 DC 迁移、二维码过期自动刷新与两步验证（2FA）。
